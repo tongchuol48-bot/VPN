@@ -1,0 +1,171 @@
+import threading
+import sys
+import queue
+import time
+
+# --- CONFIGURATION ---
+ENCRYPTION_KEY = 42
+
+
+def xor_cipher(data):
+    """Simple XOR-based 'encryption'."""
+    data = bytearray(data)
+    for i in range(len(data)):
+        data[i] ^= ENCRYPTION_KEY
+    return bytes(data)
+
+
+# -----------------------------
+#  MOCK SOCKET IMPLEMENTATION
+# -----------------------------
+class MockSocket:
+    """
+    A fake socket that uses two queues to simulate network I/O.
+    This allows your VPN code to run without touching real networking.
+    """
+
+    def __init__(self):
+        self.recv_queue = queue.Queue()
+        self.peer = None
+        self.closed = False
+
+    def connect(self, peer):
+        """Connect two mock sockets."""
+        self.peer = peer
+        peer.peer = self
+
+    def send(self, data):
+        if self.closed:
+            return
+        if self.peer:
+            self.peer.recv_queue.put(data)
+
+    def recv(self, bufsize):
+        try:
+            return self.recv_queue.get(timeout=1)
+        except queue.Empty:
+            return b""
+
+    def close(self):
+        self.closed = True
+
+
+# Create a pair of mock sockets
+def mock_socket_pair():
+    s1 = MockSocket()
+    s2 = MockSocket()
+    s1.connect(s2)
+    return s1, s2
+
+
+# -----------------------------
+# VPN SERVER SIDE (mocked)
+# -----------------------------
+def handle_client(client_socket):
+    """
+    Middle node that forwards encrypted traffic between client and mock internet.
+    """
+    print("[SERVER] Client connected.")
+
+    # Fake “remote internet server”
+    client_to_remote, remote_to_client = mock_socket_pair()
+
+    # Fake internet server thread
+    def fake_internet_server(sock):
+        while True:
+            data = sock.recv(4096)
+            if not data:
+                break
+
+            # Decrypt request
+            request = xor_cipher(data)
+
+            print("\n[FAKE INTERNET SERVER] Received decrypted request:")
+            print(request.decode(errors='ignore'))
+
+            # Respond with mocked HTML
+            fake_response = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nHello from fake server!"
+            encrypted = xor_cipher(fake_response)
+            sock.send(encrypted)
+
+    threading.Thread(target=fake_internet_server, args=(remote_to_client,), daemon=True).start()
+
+    # Forward function
+    def forward(src, dst):
+        while True:
+            data = src.recv(4096)
+            if len(data) == 0:
+                break
+            dst.send(data)
+        src.close()
+        dst.close()
+
+    t1 = threading.Thread(target=forward, args=(client_socket, client_to_remote), daemon=True)
+    t2 = threading.Thread(target=forward, args=(remote_to_client, client_socket), daemon=True)
+
+    t1.start()
+    t2.start()
+
+    t1.join()
+    t2.join()
+
+
+def start_server():
+    """
+    In this mock version, the server waits endlessly. 
+    (Note: Since MockSocket is in-memory, this function won't receive 
+    connections from other processes, only internal threads).
+    """
+    print("[SERVER] Mock VPN server started.")
+
+    # Create mock sockets representing "incoming connections"
+    server_socket, client_socket = mock_socket_pair()
+
+    threading.Thread(target=handle_client, args=(server_socket,), daemon=True).start()
+
+    # Wait for client mode to connect
+    print("[SERVER] Waiting for client connection...")
+    time.sleep(999)  # Keep server alive
+
+
+# -----------------------------
+# VPN CLIENT (mocked)
+# -----------------------------
+def start_client():
+    print("[CLIENT] Starting local VPN client.")
+
+    # Mock connection to the server
+    server_side, client = mock_socket_pair()
+
+    threading.Thread(target=handle_client, args=(server_side,), daemon=True).start()
+
+    # Send encrypted HTTP-like request
+    request = b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n"
+    encrypted = xor_cipher(request)
+
+    print(f"[CLIENT] Sending encrypted request: {encrypted[:50]}...")
+    client.send(encrypted)
+
+    # Receive response
+    response = client.recv(4096)
+    decrypted = xor_cipher(response)
+
+    print("\n[CLIENT] Encrypted response received:")
+    print(response[:50])
+
+    print("\n[CLIENT] Decrypted response:")
+    print(decrypted.decode(errors="ignore"))
+
+
+# -----------------------------
+# MAIN ENTRY
+# -----------------------------
+if __name__ == "__main__":
+    if len(sys.argv) < 2:
+        print("Usage: python vpn_mock.py [server|client]")
+    elif sys.argv[1] == "server":
+        start_server()
+    elif sys.argv[1] == "client":
+        start_client()
+    else:
+        print("Unknown mode.")
